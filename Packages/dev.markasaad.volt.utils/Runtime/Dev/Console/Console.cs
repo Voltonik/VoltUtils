@@ -1,6 +1,8 @@
 ﻿using UnityEngine;
 using System.Collections.Generic;
 using System;
+using System.IO;
+using System.Linq;
 using Volt.Utils.Extensions;
 
 namespace Volt.Utils.Dev {
@@ -85,6 +87,12 @@ namespace Volt.Utils.Dev {
         private static HashSet<string> s_logMessages = new HashSet<string>();
         private static LogType s_consoleLogLevel;
 
+        // The commands entered since 'record', or null when not recording.
+        private static List<string> s_recording;
+        // How many lines at the front of the queue an exec put there, and how many of those belong to the level 'record' ran at.
+        private static int s_fileLines;
+        private static int s_recordLevel;
+
         public static void Init(IConsoleUI consoleUI) {
             s_consoleUI = consoleUI;
             s_consoleUI.Init();
@@ -92,7 +100,8 @@ namespace Volt.Utils.Dev {
 
             AddCommand("help", CmdHelp, "Show available commands. help <page> for the next pages.");
             AddCommand("vars", CmdVars, "Show available variables.");
-            AddCommand("exec", CmdExec, "Executes commands from file.");
+            AddCommand("exec", CmdExec, "Executes commands from a .cfg script, by name or path. exec alone lists the scripts.");
+            AddCommand("record", CmdRecord, "Records the commands you enter. record stop [name] saves them as a script, record cancel drops them.");
 
             AddCommand("clear", CmdClear, "Clears the console.");
 
@@ -112,6 +121,9 @@ namespace Volt.Utils.Dev {
             s_logMessages = new HashSet<string>();
             s_historyNextIndex = 0;
             s_historyIndex = 0;
+            s_recording = null;
+            s_fileLines = 0;
+            s_recordLevel = 0;
 
             Application.logMessageReceived -= OnLogMessage;
 
@@ -262,6 +274,7 @@ namespace Volt.Utils.Dev {
                 // Remove before executing as we may hit an 'exec' command that wants to insert commands
                 var cmd = s_pendingCommands[0];
                 s_pendingCommands.RemoveAt(0);
+                Record(cmd);
                 ExecuteCommand(cmd);
             }
         }
@@ -313,40 +326,35 @@ namespace Volt.Utils.Dev {
 
 
         public static string TabComplete(string prefix) {
-            // Look for possible tab completions
-            List<string> matches = new List<string>();
+            int space = prefix.LastIndexOf(' ');
+            if (space < 0)
+                return Complete("", prefix, s_commands.Keys.Concat(ConfigVar.ConfigVars.Keys));
 
-            foreach (var c in s_commands) {
-                var name = c.Key;
-                if (!name.StartsWith(prefix, true, null))
-                    continue;
-                matches.Add(name);
-            }
-
-            foreach (var v in ConfigVar.ConfigVars) {
-                var name = v.Key;
-                if (!name.StartsWith(prefix, true, null))
-                    continue;
-                matches.Add(name);
-            }
-
-            if (matches.Count == 0)
+            // Arguments complete only for exec, to script names.
+            if (!prefix.StartsWith("exec ", StringComparison.OrdinalIgnoreCase))
                 return prefix;
+            return Complete(prefix[..(space + 1)], prefix[(space + 1)..], Scripts().Select(Path.GetFileNameWithoutExtension).Distinct());
+        }
+
+        private static string Complete(string head, string word, IEnumerable<string> candidates) {
+            var matches = candidates.Where(c => c.StartsWith(word, true, null)).OrderBy(c => c).ToList();
+            if (matches.Count == 0)
+                return head + word;
 
             // Look for longest common prefix
             int lcp = matches[0].Length;
             for (var i = 0; i < matches.Count - 1; i++) {
                 lcp = Mathf.Min(lcp, CommonPrefix(matches[i], matches[i + 1]));
             }
-            prefix += matches[0][prefix.Length..lcp];
+            word += matches[0][word.Length..lcp];
             if (matches.Count > 1) {
                 // write list of possible completions
                 for (var i = 0; i < matches.Count; i++)
                     Console.Write(" " + matches[i]);
             } else {
-                prefix += " ";
+                word += " ";
             }
-            return prefix;
+            return head + word;
         }
 
         public static string HistoryUp(string current) {
@@ -405,29 +413,144 @@ namespace Volt.Utils.Dev {
         }
 
         private static void CmdExec(string[] arguments) {
-            bool silent = false;
-            string filename;
-            if (arguments.Length == 1) {
-                filename = arguments[0];
-            } else if (arguments.Length == 2 && arguments[0] == "-s") {
-                silent = true;
-                filename = arguments[1];
-            } else {
-                OutputString("Usage: exec [-s] <filename>");
+            bool silent = (arguments.Length == 2) && (arguments[0] == "-s");
+            if ((arguments.Length != 1) && !silent) {
+                ListScripts();
+                return;
+            }
+
+            string filename = FindScript(arguments[^1]);
+            if (filename == null) {
+                if (!silent)
+                    OutputString("Exec failed: no script " + arguments[^1] + ". Type exec to list them.");
                 return;
             }
 
             try {
-                var lines = System.IO.File.ReadAllLines(filename);
+                var lines = File.ReadAllLines(filename);
                 s_pendingCommands.InsertRange(0, lines);
+                s_fileLines += lines.Length;
                 if (s_pendingCommands.Count > 128) {
                     s_pendingCommands.Clear();
+                    s_fileLines = 0;
+                    s_recordLevel = 0;
                     OutputString("Command overflow. Flushing pending commands!!!");
                 }
             } catch (Exception e) {
                 if (!silent)
                     OutputString("Exec failed: " + e.Message);
             }
+        }
+
+        // Every .cfg under the project's Assets (the Data folder in a build), then under persistentDataPath.
+        private static IEnumerable<string> Scripts() {
+            foreach (var root in new[] { Application.dataPath, Application.persistentDataPath }) {
+                if (!Directory.Exists(root))
+                    continue;
+                foreach (var path in Directory.EnumerateFiles(root, "*.cfg", SearchOption.AllDirectories)) {
+                    // Windows matches *.cfg to any extension that starts with cfg.
+                    if (path.EndsWith(".cfg", StringComparison.OrdinalIgnoreCase))
+                        yield return path.Replace('\\', '/');
+                }
+            }
+        }
+
+        // A path that exists as given, else the first script with that name, with or without .cfg.
+        private static string FindScript(string name) {
+            if (File.Exists(name))
+                return name;
+            return Scripts().FirstOrDefault(path => string.Equals(Path.GetFileName(path), name, StringComparison.OrdinalIgnoreCase)
+                                                    || string.Equals(Path.GetFileNameWithoutExtension(path), name, StringComparison.OrdinalIgnoreCase));
+        }
+
+        private static void ListScripts() {
+            var project = Path.GetDirectoryName(Application.dataPath).Replace('\\', '/') + "/";
+            var lines = Scripts().Select(path => {
+                var folder = path[..path.LastIndexOf('/')];
+                return new[] { Path.GetFileNameWithoutExtension(path), folder.StartsWith(project) ? folder[project.Length..] : folder };
+            }).ToList();
+
+            OutputString("Usage: exec [-s] <script or path>. " + ((lines.Count == 0) ? "No scripts found." : "Scripts:"));
+            if (lines.Count > 0)
+                OutputString(ConsoleUtility.PadElementsInLines(lines, 3));
+        }
+
+        // Called for each queued command before it runs. Lines an exec queued while recording are left out: the exec line itself is recorded.
+        private static void Record(string command) {
+            bool fromFile = s_fileLines > 0;
+            bool nested = s_fileLines > s_recordLevel;
+            if (fromFile)
+                s_fileLines--;
+            if ((s_recording == null) || nested)
+                return;
+            if (fromFile)
+                s_recordLevel--;
+
+            var tokens = Tokenize(command);
+            if ((tokens.Count > 0) && (tokens[0].ToLower() != "record"))
+                s_recording.Add(command);
+        }
+
+        private static void CmdRecord(string[] arguments) {
+            string verb = (arguments.Length > 0) ? arguments[0].ToLower() : "";
+            if (verb == "") {
+                if (s_recording != null) {
+                    OutputString($"Recording ({s_recording.Count} commands so far). record stop [name] saves them, record cancel drops them.");
+                    return;
+                }
+                s_recording = new List<string>();
+                s_recordLevel = s_fileLines;
+                OutputString("Recording. Enter commands, then record stop [name] to save them as a script.");
+            } else if (s_recording == null) {
+                OutputString("Not recording. Type record to start.");
+            } else if (verb == "cancel") {
+                s_recording = null;
+                OutputString("Recording dropped.");
+            } else if (verb == "stop") {
+                if (s_recording.Count == 0) {
+                    s_recording = null;
+                    OutputString("Nothing recorded.");
+                    return;
+                }
+                string name = (arguments.Length > 1) ? arguments[1] : "recording-" + DateTime.Now.ToString("yyyyMMdd-HHmmss");
+                string path = SaveRecording(name.EndsWith(".cfg", StringComparison.OrdinalIgnoreCase) ? name[..^4] : name);
+                if (path == null)
+                    return;
+                OutputString($"Saved {s_recording.Count} commands to {path}. Run them with: exec {Path.GetFileNameWithoutExtension(path)}");
+                s_recording = null;
+            } else {
+                OutputString("Usage: record | record stop [name] | record cancel");
+            }
+        }
+
+        // In the Editor it asks where in Assets to save, starting in the folder of the first script there; in a build it saves to persistentDataPath.
+        // Returns the path, or null when not saved (the recording carries on).
+        private static string SaveRecording(string name) {
+#if UNITY_EDITOR
+            var first = Scripts().FirstOrDefault(p => p.StartsWith(Application.dataPath + "/"));
+            var folder = (first != null) ? "Assets" + first[Application.dataPath.Length..first.LastIndexOf('/')] : "Assets";
+            var path = UnityEditor.EditorUtility.SaveFilePanelInProject("Save console script", name, "cfg", "Save the recorded commands as a script.", folder);
+            if (string.IsNullOrEmpty(path)) {
+                OutputString("Not saved: still recording. record stop to try again.");
+                return null;
+            }
+#else
+            var path = Path.Join(Application.persistentDataPath, name + ".cfg");
+            if (File.Exists(path)) {
+                OutputString(name + " exists already: record stop <another name>.");
+                return null;
+            }
+#endif
+            try {
+                File.WriteAllLines(path, s_recording);
+            } catch (Exception e) {
+                OutputString("Not saved: " + e.Message + ". Still recording.");
+                return null;
+            }
+#if UNITY_EDITOR
+            UnityEditor.AssetDatabase.ImportAsset(path);
+#endif
+            return path;
         }
 
         private static void CmdClear(string[] arguments) {
